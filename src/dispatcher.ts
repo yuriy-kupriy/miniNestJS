@@ -3,10 +3,26 @@ import type { Container, Constructor } from './container.js';
 import { ValidationException, validateBody } from './pipes/validation.pipe.js';
 import { collectRoutes, type Route } from './router.js';
 
+const MAX_BODY_BYTES = 1_000_000;
+
+class MalformedBodyError extends Error {}
+class PayloadTooLargeError extends Error {}
+
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    });
+
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) {
@@ -16,11 +32,16 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('Malformed JSON body'));
+        reject(new MalformedBodyError());
       }
     });
+
     req.on('error', reject);
   });
+}
+
+function routeNeedsBody(route: Route): boolean {
+  return Object.values(route.paramsMeta).some((meta) => meta.type === 'body');
 }
 
 async function buildArgs(
@@ -63,20 +84,20 @@ export function createServer(container: Container, controllers: Constructor[]): 
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      const route = routes.find(
-        (candidate) => candidate.method === req.method && candidate.regex.test(url.pathname),
-      );
+      const matchingPath = routes.filter((candidate) => candidate.regex.test(url.pathname));
+      const route = matchingPath.find((candidate) => candidate.method === req.method);
 
       if (!route) {
-        send(res, 404, { error: 'Not Found' });
+        send(res, matchingPath.length > 0 ? 405 : 404, {
+          error: matchingPath.length > 0 ? 'Method Not Allowed' : 'Not Found',
+        });
         return;
       }
 
       const match = route.regex.exec(url.pathname);
       const groups = match?.groups ?? {};
 
-      const needsBody = ['POST', 'PUT', 'PATCH'].includes(route.method);
-      const rawBody = needsBody ? await readJsonBody(req) : undefined;
+      const rawBody = routeNeedsBody(route) ? await readJsonBody(req) : undefined;
 
       const controllerInstance = container.resolve<Record<string | symbol, (...args: unknown[]) => unknown>>(
         route.controller,
@@ -89,9 +110,13 @@ export function createServer(container: Container, controllers: Constructor[]): 
     } catch (error) {
       if (error instanceof ValidationException) {
         send(res, 400, { errors: error.errors });
-        return;
+      } else if (error instanceof MalformedBodyError) {
+        send(res, 400, { error: 'Malformed JSON body' });
+      } else if (error instanceof PayloadTooLargeError) {
+        send(res, 413, { error: 'Payload Too Large' });
+      } else {
+        send(res, 500, { error: 'Internal Server Error' });
       }
-      send(res, 500, { error: 'Internal Server Error' });
     }
   });
 }

@@ -80,3 +80,23 @@ test('DELETE /users/:id removes the record', async () => {
   assert.equal(res.status, 200);
   assert.equal(body.deleted, true);
 });
+
+test('POST /users with malformed JSON returns 400, not 500', async () => {
+  const res = await fetch(`${baseUrl}/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{not valid json',
+  });
+  const body = await res.json();
+
+  assert.equal(res.status, 400);
+  assert.match(JSON.stringify(body), /Malformed JSON/);
+});
+
+test('a known path with an unregistered method returns 405, not 404', async () => {
+  const res = await fetch(`${baseUrl}/users/7`, { method: 'PATCH' });
+  const body = await res.json();
+
+  assert.equal(res.status, 405);
+  assert.match(JSON.stringify(body), /Method Not Allowed/);
+});
