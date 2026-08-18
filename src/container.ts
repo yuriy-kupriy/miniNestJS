@@ -30,9 +30,6 @@ export class Container {
 
   resolve<T>(target: Target, path: string[] = []): T {
     if (isToken(target)) {
-      // Tokens are aliases, not graph nodes on their own — resolving one doesn't
-      // count as "visiting" it, so the path is passed through unchanged and the
-      // cycle check happens once the underlying class is reached below.
       if (this.classTokens.has(target)) {
         return this.resolve<T>(this.classTokens.get(target)!, path);
       }
