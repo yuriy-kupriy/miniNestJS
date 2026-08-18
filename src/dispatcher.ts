@@ -1,12 +1,24 @@
 import http from 'node:http';
 import type { Container, Constructor } from './container.js';
-import { ValidationException, validateBody } from './pipes/validation.pipe.js';
+import { HttpError } from './http-error.js';
+import { validateBody } from './pipes/validation.pipe.js';
 import { collectRoutes, type Route } from './router.js';
 
 const MAX_BODY_BYTES = 1_000_000;
 
-class MalformedBodyError extends Error {}
-class PayloadTooLargeError extends Error {}
+class MalformedBodyError extends HttpError {
+  readonly status = 400;
+  constructor() {
+    super('Malformed JSON body');
+  }
+}
+
+class PayloadTooLargeError extends HttpError {
+  readonly status = 413;
+  constructor() {
+    super('Payload Too Large');
+  }
+}
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -108,12 +120,8 @@ export function createServer(container: Container, controllers: Constructor[]): 
       const successStatus = route.method === 'POST' ? 201 : 200;
       send(res, successStatus, result);
     } catch (error) {
-      if (error instanceof ValidationException) {
-        send(res, 400, { errors: error.errors });
-      } else if (error instanceof MalformedBodyError) {
-        send(res, 400, { error: 'Malformed JSON body' });
-      } else if (error instanceof PayloadTooLargeError) {
-        send(res, 413, { error: 'Payload Too Large' });
+      if (error instanceof HttpError) {
+        send(res, error.status, error.toResponseBody());
       } else {
         send(res, 500, { error: 'Internal Server Error' });
       }
