@@ -1,11 +1,13 @@
-# mini-nest — Частина 1: IoC-контейнер, Частина 2: HTTP
+# mini-nest — власний IoC-контейнер + HTTP-фреймворк
 
 Мінімальний DI-контейнер у стилі NestJS: `@Injectable()`, резолв за
 `design:paramtypes`, `@Inject(token)`, скоупи `singleton`/`transient` та
-детекція циклічних залежностей — плюс HTTP-шар поверх нього: маршрутизація
-на декораторах контролерів і валідація DTO.
+детекція циклічних залежностей — HTTP-шар поверх нього: маршрутизація на
+декораторах контролерів — і повний життєвий цикл запиту: Middleware, Guard,
+Interceptor, Pipe (Zod) та Exception Filter, з наскрізним `requestId` через
+`AsyncLocalStorage`.
 
-Частина 2 з 3. Далі: Лекція 8 — pipes, guards, interceptors, фільтри.
+Частина 3 з 3 (фінальна).
 
 ## Як запустити
 
@@ -24,7 +26,7 @@ Node (`node --test`) — метадані декораторів емітить 
 docker compose run --rm api npm test
 ```
 
-У Docker (частина 2, реальний сервер):
+У Docker (реальний сервер):
 
 ```bash
 docker compose up api
@@ -40,24 +42,44 @@ src/
     inject.ts              # @Inject(token)
     controller.ts            # @Controller(prefix)
     methods.ts                 # @Get/@Post/@Put/@Patch/@Delete
-    params.ts                    # @Body/@Param/@Query
-  container.ts                    # Container: resolve/registerValue/registerClass
-  tokens.ts                        # InjectionToken, приклад символьного токена
-  router.ts                         # collectRoutes: метадані контролера → список маршрутів
-  dispatcher.ts                      # HTTP-сервер поверх node:http
+    params.ts                    # @Body(schema)/@Param/@Query
+    use-guards.ts                   # @UseGuards(...guards) — метод-декоратор
+    use-interceptors.ts               # @UseInterceptors(...interceptors) — клас-декоратор
+  container.ts                          # Container: resolve/registerValue/registerClass
+  tokens.ts                              # InjectionToken, приклад символьного токена
+  router.ts                               # collectRoutes: метадані контролера → список маршрутів
+  dispatcher.ts                             # HTTP-сервер: весь життєвий цикл запиту
+  http-error.ts                               # HttpError — база для transport-рівня помилок
+  context/
+    request-context.ts                          # AsyncLocalStorage: runWithRequestContext, getRequestId
+  errors/
+    not-found.error.ts                             # NotFoundError — доменна помилка
+  middleware/
+    middleware.ts                                    # тип Middleware
+    request-logging.middleware.ts                      # дефолтний middleware: логує вхідний запит
+  guards/
+    guard.ts                                             # інтерфейс Guard
+    auth.guard.ts                                          # AuthGuard — перевіряє заголовок Authorization
+  interceptors/
+    interceptor.ts                                           # інтерфейс Interceptor + InterceptorContext
+    logging.interceptor.ts                                     # LoggingInterceptor — міряє тривалість
+  filters/
+    exception.filter.ts                                          # toHttpResponse: мапінг помилок у HTTP
   pipes/
-    validation.pipe.ts                 # plainToInstance + validate → DTO або ValidationException
+    zod-validation.pipe.ts                                         # валідація на Zod 4
   dto/
-    create-user.dto.ts                   # DTO з правилами class-validator
+    create-user.schema.ts                                            # z.object(...) — схема + інферований тип
   services/
-    users.service.ts                       # приклад @Injectable() сервісу
+    users.service.ts                                                   # приклад @Injectable() сервісу
   controllers/
-    users.controller.ts                      # приклад @Controller('users')
-  app.ts                                      # склеює Container + контролери + dispatcher
+    users.controller.ts                                                  # приклад @Controller('users')
+  app.ts                                                                   # склеює Container + контролери + dispatcher
 test/
-  container.test.ts    # резолв графа, singleton/transient, @Inject, цикл
-  router.test.ts         # збір маршрутів із метаданих, container-reuse контролера
-  http.test.ts             # e2e: реальний сервер + fetch — param/query/body/валідація
+  container.test.ts        # резолв графа, singleton/transient, @Inject, цикл
+  router.test.ts             # збір маршрутів із метаданих, container-reuse контролера
+  http.test.ts                 # e2e: реальний сервер + fetch — param/query/body/валідація
+  lifecycle-order.test.ts        # точний порядок Middleware→Guard→Interceptor→Pipe→Handler
+  request-context.test.ts          # X-Request-Id, ізоляція паралельних запитів
 ```
 
 ## Як це працює
@@ -127,14 +149,102 @@ test/
 контролера, де параметр-декоратори йдуть у довільному порядку відносно
 методу).
 
-`@Body()`-параметр додатково проходить [`src/pipes/validation.pipe.ts`](src/pipes/validation.pipe.ts):
-клас DTO для нього береться не з `PARAMS_METADATA`, а з `design:paramtypes`
-методу (той самий механізм, що й у контейнері частини 1, тільки застосований
-до методу, а не конструктора) — `plainToInstance(DtoClass, rawBody)` спершу
-перетворює сирий об'єкт на екземпляр класу, і лише тоді `validate(instance)`
-із `class-validator` справді перевіряє його: без `plainToInstance` валідатор
-отримав би plain object без метаданих класу і мовчки нічого б не знайшов.
-Невалідне тіло кидає `ValidationException` зі списком
-`{ field, constraints }[]` на кожне поле, який диспетчер серіалізує в
-`400`; валідне тіло доходить до методу контролера вже як `instanceof
-CreateUserDto`, а не сирий JSON.
+`@Body()`-параметр додатково проходить через Pipe (детальніше — у розділі
+частини 3 нижче, механізм валідації відтоді переїхав на Zod).
+
+### Частина 3: життєвий цикл запиту
+
+```
+             ┌──────────────────────────────────────────────────────────┐
+             │                     кожен HTTP-запит                     │
+             └──────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+                              ┌───────────────┐
+                              │   Middleware   │  глобальний, для КОЖНОГО
+                              │ (X-Request-Id  │  запиту (навіть 404/403);
+                              │  вже в ALS)     │  не може відхилити запит
+                              └───────┬───────┘
+                                      ▼
+                                ┌───────────┐
+                                │   Guard   │  тільки boolean; false → 403,
+                                │  (auth?)  │  нижче нічого не викликається
+                                └─────┬─────┘
+                                      ▼ true
+                          ┌───────────────────────┐
+                          │  Interceptor (before)  │  код ДО next()
+                          └───────────┬───────────┘
+                                      ▼
+                                  ┌───────┐
+                                  │  Pipe │  Zod schema.safeParse — валідація/
+                                  │ (Zod) │  трансформація одного @Body()-аргументу
+                                  └───┬───┘
+                                      ▼
+                                ┌───────────┐
+                                │  Handler  │  метод контролера
+                                └─────┬─────┘
+                                      ▼
+                          ┌───────────────────────┐
+                          │  Interceptor (after)   │  код ПІСЛЯ next() —
+                          └───────────┬───────────┘  тільки якщо next() не впав
+                                      ▼
+                              HTTP-відповідь
+
+  Будь-який кидок на кроках Guard/Pipe/Handler/Interceptor (крім самого
+  Guard, який лише повертає boolean і ніколи не кидає) ловиться ОДНИМ
+  try/catch навколо всього циклу (src/dispatcher.ts) і йде в
+  Exception Filter (src/filters/exception.filter.ts) — єдине місце, що
+  вирішує фінальний HTTP-статус/тіло для помилок:
+
+    NotFoundError      → 404 { error: <message> }
+    ValidationError     → 400 { errors: [{ field, message }] }
+    HttpError-нащадки    → власний status/тіло (malformed body, 413, …)
+    будь-що інше           → 500 { error: 'Internal Server Error' }, без
+                              стек-трейсу й оригінального повідомлення
+```
+
+Точний порядок шести етапів (`middleware`, `guard`, `interceptor:before`,
+`pipe`, `handler`, `interceptor:after`) зафіксований тестом
+[`test/lifecycle-order.test.ts`](test/lifecycle-order.test.ts): тестовий
+контролер зі своїми `Guard`/`Interceptor`/`middleware`-шпигунами пише мітки
+у спільний масив під час РЕАЛЬНОГО HTTP-запиту, і тест звіряє його з
+очікуваною послідовністю один-в-один.
+
+**Guard проти Interceptor.** Guard відповідає лише на одне питання —
+«пускати чи ні» — до всього іншого, і не може вплинути на відповідь: його
+сигнатура (`canActivate(req): boolean`) фізично не дає йому доступу до
+`res`. Interceptor, навпаки, обгортає виклик (`intercept(ctx, next)`) і
+бачить і момент до, і момент після — рівно тому `LoggingInterceptor` може
+поставити таймер до `next()` і залогувати тривалість після нього, а Guard
+для такого не підходить у принципі.
+
+**Чому Pipe — це Zod, а не class-validator.** `@Body(schema)` тепер приймає
+Zod-схему напряму замість DTO-класу з `design:paramtypes`: Zod не потребує
+декораторів чи стирання типів — схема сама одночасно і валідує (`safeParse`),
+і несе тип (`z.infer<typeof schema>`). Помилка розбору кидає власний
+`ValidationError` зі списком `{ field, message }[]` (Zod 4: `error.issues`,
+а не `error.errors` з v3 — типова пастка при пошуку прикладів у мережі).
+
+**Чому AsyncLocalStorage, а не глобальна змінна.** Наївний варіант —
+`let currentRequestId` на рівні модуля — ламається, щойно в обробнику
+з'являється хоч один `await`: Node однопотоковий, і поки перший запит чекає
+на `await` (читання тіла, звернення до "БД"), event loop встигає прийняти
+й почати обробляти ДРУГИЙ запит, який перезапише той самий глобал своїм
+id. Коли перший запит прокидається після `await` і логує
+`currentRequestId`, там уже чужий id — той самий баг, що на Лекції 2 з
+глобальним лічильником. `AsyncLocalStorage` натомість прив'язує сховище не
+до модуля, а до самого ланцюжка асинхронних викликів (`async_hooks`): кожен
+виклик `als.run(store, callback)` створює контекст, який автоматично
+успадковується всіма `await`/`Promise`/`setTimeout` всередині `callback`,
+незалежно від того, скільки інших запитів виконується паралельно. Саме
+тому `als.run` в [`src/dispatcher.ts`](src/dispatcher.ts) обгортає ВЕСЬ
+цикл запиту (middleware → guard → interceptor → pipe → handler → filter)
+одним викликом — розклади цю обгортку на частини, і глибокий код (сервіс,
+викликаний за два рівні від диспетчера) втратить доступ до сховища.
+[`test/request-context.test.ts`](test/request-context.test.ts) доводить це
+навантаженням: 10 паралельних запитів, кожен зі своїм `X-Request-Id` і
+випадковою затримкою всередині обробника (щоб гарантувати реальне
+переплетення event loop'а), і жодна відповідь не отримує чужий id.
+`grep -n requestId src/services/*.ts` показує лише читання
+(`const requestId = getRequestId()`) — жодного параметра з id у сигнатурі
+`UsersService`.

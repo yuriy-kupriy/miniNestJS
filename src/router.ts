@@ -3,6 +3,8 @@ import type { Constructor } from './container.js';
 import { CONTROLLER_PREFIX } from './decorators/controller.js';
 import { ROUTES_METADATA, type HttpMethod, type RouteDefinition } from './decorators/methods.js';
 import { PARAMS_METADATA, type ParamsMeta } from './decorators/params.js';
+import { GUARDS_METADATA, type GuardClass } from './decorators/use-guards.js';
+import { INTERCEPTORS_METADATA, type InterceptorClass } from './decorators/use-interceptors.js';
 
 export interface Route {
   method: HttpMethod;
@@ -10,7 +12,8 @@ export interface Route {
   controller: Constructor;
   propertyKey: string | symbol;
   paramsMeta: ParamsMeta;
-  paramTypes: unknown[];
+  guards: GuardClass[];
+  interceptors: InterceptorClass[];
 }
 
 function joinPath(prefix: string, path: string): string {
@@ -26,12 +29,13 @@ function toRegex(fullPath: string): RegExp {
 export function collectRoutes(controller: Constructor): Route[] {
   const prefix: string = Reflect.getMetadata(CONTROLLER_PREFIX, controller) ?? '';
   const routes: RouteDefinition[] = Reflect.getMetadata(ROUTES_METADATA, controller) ?? [];
+  const interceptors: InterceptorClass[] = Reflect.getMetadata(INTERCEPTORS_METADATA, controller) ?? [];
 
   return routes.map(({ method, path, propertyKey }) => {
     const paramsMeta: ParamsMeta =
       Reflect.getMetadata(PARAMS_METADATA, controller.prototype, propertyKey) ?? {};
-    const paramTypes: unknown[] =
-      Reflect.getMetadata('design:paramtypes', controller.prototype, propertyKey) ?? [];
+    const guards: GuardClass[] =
+      Reflect.getMetadata(GUARDS_METADATA, controller.prototype, propertyKey) ?? [];
 
     return {
       method,
@@ -39,7 +43,8 @@ export function collectRoutes(controller: Constructor): Route[] {
       controller,
       propertyKey,
       paramsMeta,
-      paramTypes,
+      guards,
+      interceptors,
     };
   });
 }
