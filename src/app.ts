@@ -2,10 +2,11 @@ import 'reflect-metadata';
 import { Container } from './container.js';
 import { UsersController } from './controllers/users.controller.js';
 import { createServer } from './dispatcher.js';
+import { requestLoggingMiddleware } from './middleware/request-logging.middleware.js';
 
 export function createApp() {
   const container = new Container();
-  const server = createServer(container, [UsersController]);
+  const server = createServer(container, [UsersController], { middleware: [requestLoggingMiddleware] });
   return { container, server };
 }
 
